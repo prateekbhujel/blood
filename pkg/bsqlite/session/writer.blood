@@ -672,6 +672,10 @@ priv fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut wo
         build_sorted_int_keys(mut p, cat.trees[tree.raw], keys)?
         return
     }
+    if p.fast_paths && bk_fast_keys(mut p, cat, ti, tree)? is .Some(fkeys) {
+        build_sorted_fast_keys(mut p, cat.trees[tree.raw], fkeys)?
+        return
+    }
     let t = cat.schema.tables[ti]
     let primary = cat.trees[cat.tables[ti].primary.raw]
     let spec = cat.trees[tree.raw]

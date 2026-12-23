@@ -600,3 +600,248 @@ priv fn build_sorted_int_keys(mut p: Pager, spec: TreeSpec, k: IntKeys) needs { 
         }
     }
 }
+
+/// Maximum number of leading index key columns (excluding trailing rowid) on
+/// the in-memory radix-sorted build path.
+priv const BK_FAST_MAX_COLS: u64 = 16
+/// Memory cap for in-memory index key sorting (matching `BK_INT_KEY_MEM`).
+priv const BK_FAST_KEY_MEM: u64 = 16 << PACK_IDX_BITS
+
+/// In-memory index keys for plain-column secondary indexes on rowid tables,
+/// sorted with `sort_order_rows` before streaming into `builder`.
+priv struct FastIndexKeys {
+    pub terms: Vec<FastTerm>,
+    pub vals: Vec<OrderCell>,
+    pub arena: Vec<u8>,
+    pub rowids: Vec<i64>,
+    pub slots: Vec<IntSortSlot>,
+    pub width: u64,
+}
+
+/// Collect and sort all index entries in memory when every key column is a
+/// local leading column (or rowid alias) with a known collation, every table
+/// cell is local, and total buffered bytes stay within `BK_FAST_KEY_MEM`.
+/// Returns `.None` without writing anything to fall back to the disk sorter.
+priv fn bk_fast_keys(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId) -> Option<FastIndexKeys> needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[ti]
+    let primary = cat.trees[cat.tables[ti].primary.raw]
+    let spec = cat.trees[tree.raw]
+    if !(primary.kind is .Rowids(_)) || spec.partial is .Some(_) || t.generated.len() != 0 { return .None }
+    let nslots = spec.slots.len()
+    if nslots < 2 || nslots > BK_FAST_MAX_COLS + 1 || spec.order.len() != nslots { return .None }
+    let width = nslots - 1
+    if !(spec.slots[width] is .Rowid) { return .None }
+    let rterm = spec.order[width]
+    if rterm.field.to_u64() != width || !(rterm.direction is .Asc) || !(rterm.coll is .Binary) { return .None }
+    if spec.unique is .Terms(u) && (u == 0 || u.to_u64() > width) { return .None }
+
+    let wref = writable_ref(t)
+    let cols: Vec<LocalCol> = Vec.with_capacity(width)
+    let terms: Vec<FastTerm> = Vec.with_capacity(width)
+    let max_need = 0u64
+    for j in 0..width {
+        let st = spec.order[j]
+        if st.field.to_u64() != j || st.coll is .Unknown { return .None }
+        let .Column(c) = spec.slots[j] else { return .None }
+        let .Some((col, _)) = local_col(wref, c.raw) else { return .None }
+        max_need = std.num.max(max_need, col.need())
+        cols.push(col)
+        terms.push(FastTerm { col, real: false, desc: st.direction is .Desc, nulls: .Native, coll: st.coll, proj_idx: j.to_i32() })
+    }
+
+    let t0 = terms[0]
+    let base_row_mem = 32u64 + width * 16u64
+    let max_rows = 1u64 << PACK_IDX_BITS
+    let mem = 0u64
+    let vals: Vec<OrderCell> = []
+    let arena: Vec<u8> = []
+    let rowids: Vec<i64> = []
+    let slots: Vec<IntSortSlot> = []
+    let f = LocalFields.empty()
+    let has_prev = false
+    let prev_rowid = 0i64
+    let cur = TableCursor.open(p, primary.root.raw, false)
+    while next_leaf(mut cur, mut p)? is .Some(leaf) {
+        let page = leaf.view(p)?
+        for i in 0..leaf.layout.count {
+            let .Row(rowid, payload) = cur.local_cell(page, leaf.layout, i)? else { return .None }
+            if has_prev && rowid <= prev_rowid { return .None }
+            has_prev = true
+            prev_rowid = rowid
+            let n = rowids.len()
+            if n >= max_rows || base_row_mem > BK_FAST_KEY_MEM - mem { return .None }
+            mem += base_row_mem
+            if max_need > 0 { f.read(payload, max_need)? }
+            let slot = IntSortSlot { sort_key: 0, ord: n, idx: n.to_u32(), null_rank: 0 }
+            for j in 0..width {
+                let col = cols[j]
+                match col {
+                    .Rowid => {
+                        if j == 0 { slot = scalar_slot(t0, KEY_INT, encode_f64_order(rowid.to_f64()), n) }
+                        vals.push(OrderCell { tag: KEY_INT, len: 0, data: rowid.to_u64() })
+                    }
+                    .Field(fi) => {
+                        if fi >= f.count || f.types[fi] == 0 {
+                            if j == 0 { slot = scalar_slot(t0, KEY_NULL, 0, n) }
+                            vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
+                        } else if serial_is_int(f.types[fi]) {
+                            let iv = local_page_int(payload, f.offs[fi], f.types[fi].to_u8())
+                            if j == 0 { slot = scalar_slot(t0, KEY_INT, encode_f64_order(iv.to_f64()), n) }
+                            vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
+                        } else {
+                            match f.val(payload, rowid, col, .None)? {
+                                .Text { off, len } => {
+                                    let nb = len.to_u64()
+                                    if nb > BK_FAST_KEY_MEM - mem { return .None }
+                                    mem += nb
+                                    let slice = payload[off.to_u64()..(off.to_u64() + nb)]
+                                    if j == 0 {
+                                        let (pref, _) = text_prefix_be(slice, t0.coll)
+                                        slot = scalar_slot(t0, KEY_TEXT, pref, n)
+                                    }
+                                    let aoff = arena.len()
+                                    if nb > 0 { arena.push_bytes(slice) }
+                                    vals.push(OrderCell { tag: KEY_TEXT, len, data: aoff })
+                                }
+                                .Blob { off, len } => {
+                                    let nb = len.to_u64()
+                                    if nb > BK_FAST_KEY_MEM - mem { return .None }
+                                    mem += nb
+                                    let slice = payload[off.to_u64()..(off.to_u64() + nb)]
+                                    if j == 0 { slot = scalar_slot(t0, KEY_BLOB, bytes_prefix_be(slice, nb), n) }
+                                    let aoff = arena.len()
+                                    if nb > 0 { arena.push_bytes(slice) }
+                                    vals.push(OrderCell { tag: KEY_BLOB, len, data: aoff })
+                                }
+                                .Real(rv) => {
+                                    if j == 0 { slot = scalar_slot(t0, KEY_REAL, encode_f64_order(rv), n) }
+                                    vals.push(OrderCell { tag: KEY_REAL, len: 0, data: rv.to_bits() })
+                                }
+                                .Int(iv) => {
+                                    if j == 0 { slot = scalar_slot(t0, KEY_INT, encode_f64_order(iv.to_f64()), n) }
+                                    vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
+                                }
+                                _ => {
+                                    if j == 0 { slot = scalar_slot(t0, KEY_NULL, 0, n) }
+                                    vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rowids.push(rowid)
+            slots.push(slot)
+        }
+    }
+    sort_order_rows(terms.view_of(), vals.view_of(), arena.view_of(), width, mut slots)
+    .Some(FastIndexKeys { terms, vals, arena, rowids, slots, width })
+}
+
+@inline
+priv fn bk_cell_serial(c: OrderCell) -> u64 {
+    if c.tag == KEY_NULL { return 0 }
+    if c.tag == KEY_INT { return serial_int(c.data.to_i64()) }
+    if c.tag == KEY_REAL { return 7 }
+    if c.tag == KEY_TEXT { return 13 + 2 * c.len.to_u64() }
+    12 + 2 * c.len.to_u64()
+}
+
+@inline
+priv fn bk_cell_body_len(c: OrderCell, code: u64) -> u64 {
+    if c.tag == KEY_NULL { return 0 }
+    if c.tag == KEY_INT { return tr_int_width(code) }
+    if c.tag == KEY_REAL { return 8 }
+    c.len.to_u64()
+}
+
+@inline
+priv fn bk_put_cell_body(c: OrderCell, code: u64, arena: [u8], mut out: std.bytes.Bytes) {
+    if c.tag == KEY_INT { tr_put_int(mut out, c.data.to_i64(), tr_int_width(code)); return }
+    if c.tag == KEY_REAL { out.push_u64_be(c.data); return }
+    if (c.tag == KEY_TEXT || c.tag == KEY_BLOB) && c.len > 0 {
+        let start = c.data
+        out.push_bytes(arena[start..(start + c.len.to_u64())])
+    }
+}
+
+priv fn FastIndexKeys.record(fk: FastIndexKeys, at: u64, mut rec: std.bytes.Bytes) -> bool {
+    if at >= fk.slots.len() { return false }
+    let idx = fk.slots[at].idx.to_u64()
+    let base = idx * fk.width
+    let rowid = fk.rowids[idx]
+    let w = fk.width
+    let codes = [0u64; 17]
+    let serials = 0u64
+    let body = 0u64
+    for j in 0..w {
+        let c = fk.vals[base + j]
+        let code = bk_cell_serial(c)
+        codes[j] = code
+        serials += varint_len(code)
+        body += bk_cell_body_len(c, code)
+    }
+    let rc = serial_int(rowid)
+    codes[w] = rc
+    serials += varint_len(rc)
+    body += tr_int_width(rc)
+    let h = serial_header_len(serials)
+    rec.clear()
+    rec.reserve(h + body)
+    put_varint(mut rec, h)
+    for j in 0..(w + 1) { put_varint(mut rec, codes[j]) }
+    let av = fk.arena.view_of()
+    for j in 0..w { bk_put_cell_body(fk.vals[base + j], codes[j], av, mut rec) }
+    tr_put_int(mut rec, rowid, tr_int_width(rc))
+    true
+}
+
+/// Build an index root bottom-up from `FastIndexKeys`, validating UNIQUE
+/// prefixes before writing any page so `ROLLBACK TO` stays live on conflict.
+priv fn build_sorted_fast_keys(mut p: Pager, spec: TreeSpec, fk: FastIndexKeys) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    let empty = tr_node(mut p, spec, .Current, spec.root)?
+    if empty.count != 0 || !(empty.kind is .IndexLeaf) { fail Error.Corrupt }
+    if spec.unique is .Terms(u) {
+        let ulen = u.to_u64()
+        let av = fk.arena.view_of()
+        for i in 1..fk.slots.len() {
+            let cur_base = fk.slots[i].idx.to_u64() * fk.width
+            let has_null = for j in 0..ulen {
+                if fk.vals[cur_base + j].tag == KEY_NULL { break true }
+            } else { false }
+            if has_null { continue }
+            let prev_base = fk.slots[i - 1].idx.to_u64() * fk.width
+            let all_eq = for j in 0..ulen {
+                let tm = fk.terms[j]
+                if !(compare_order_cell_term(.Native, tm.desc, tm.coll, fk.vals[prev_base + j], fk.vals[cur_base + j], av) is .Equal) {
+                    break false
+                }
+            } else { true }
+            if all_eq {
+                fail_constraint(mut p, if spec.kind is .Clustered { EXT_CONSTRAINT_PRIMARYKEY } else { EXT_CONSTRAINT_UNIQUE })?
+            }
+        }
+    }
+    errdefer { p.phase = .Poisoned }
+    let b = builder(spec.root, .Index, p.pool.geometry)
+    let rec = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let input: Feed = .Finish
+    if fk.record(at, mut rec) { input = .Cell(0, rec.view_of()) }
+    loop {
+        match feed(mut b, input)? {
+            .More => {
+                at += 1
+                input = .Finish
+                if fk.record(at, mut rec) { input = .Cell(0, rec.view_of()) }
+            }
+            .Allocate(h) => input = .Address(bk_grant(mut p, spec, h)?)
+            .Emit(id) => {
+                overwrite_usable(mut p, id, pending_page(b))?
+                input = .Written
+            }
+            .Done => return
+        }
+    }
+}

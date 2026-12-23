@@ -1040,3 +1040,96 @@ test "bulk VACUUM MAIN forwards PRAGMA fullfsync when publishing to WAL" {
         assert ww_log(writer.session.pager)?.stable is .Through
     }
 }
+
+test "fast CREATE INDEX matches fast_paths=0 byte-for-byte across types, collations, composite keys, UNIQUE and fallbacks" {
+    provide { std.sys.MemFs } {
+        let seed_sql = """
+            PRAGMA page_size = 512;
+            CREATE TABLE empty_t(a TEXT, b INT);
+            CREATE TABLE one_t(a TEXT, b INT);
+            INSERT INTO one_t VALUES ('only', 7);
+            CREATE TABLE t(id INTEGER PRIMARY KEY, grp INT, k TEXT, v REAL, b BLOB);
+            INSERT INTO t VALUES
+                (1, 2, 'alpha', 1.5, X'0102'),
+                (2, 1, 'Alpha', 1.0, X''),
+                (3, 1, 'alpha  ', 1, X'010203'),
+                (4, NULL, NULL, NULL, NULL),
+                (5, 2, 'beta', -0.0, X'ff'),
+                (6, 2, 'Beta', 0, X'00'),
+                (7, 1, 'alpha' || char(0) || 'z', 9223372036854775807, X'aa'),
+                (8, 1, 'alpha' || char(0) || 'a', 9223372036854775806, X'ab'),
+                (9, 1, 'alpha', -9223372036854775808, X'01'),
+                (10, 3, 'gamma', -9223372036854775808.0, X'01'),
+                (11, 3, 'GAMMA  ', 9223372036854775808.0, X'02'),
+                (12, 2, 'delta', 'text_in_real', 42),
+                (13, 'txt_in_int', 99, 2.5, 'txt_in_blob');
+            ALTER TABLE t ADD COLUMN extra INT;
+            ALTER TABLE t ADD COLUMN def_nz INT DEFAULT 7;
+            INSERT INTO t VALUES (14, 1, 'omega', 3.5, X'09', 100, 9);
+            CREATE TABLE uq(a INT, b TEXT, c INT);
+            INSERT INTO uq VALUES (1, 'a', 10), (1, NULL, 11), (1, NULL, 12), (2, 'A', 13), (3, 'x  ', 14), (4, 'x', 15);
+            CREATE TABLE uq_num(v NUMERIC);
+            INSERT INTO uq_num VALUES (1), (1.0);
+            CREATE TABLE uq_nc(s TEXT);
+            INSERT INTO uq_nc VALUES ('foo'), ('FOO');
+            CREATE TABLE uq_rt(s TEXT);
+            INSERT INTO uq_rt VALUES ('bar'), ('bar   ');
+            CREATE TABLE uq_comp(a INT, b INT);
+            INSERT INTO uq_comp VALUES (5, 6), (5, 7), (5, 6);
+        """
+        let idx_sql = """
+            CREATE INDEX ix_empty ON empty_t(a, b);
+            CREATE INDEX ix_one ON one_t(a DESC, b);
+            CREATE INDEX ix_k_bin ON t(k);
+            CREATE INDEX ix_k_desc ON t(k DESC);
+            CREATE INDEX ix_k_nc ON t(k COLLATE NOCASE);
+            CREATE INDEX ix_k_rt ON t(k COLLATE RTRIM DESC);
+            CREATE INDEX ix_gv ON t(grp, v DESC);
+            CREATE INDEX ix_kv ON t(k COLLATE NOCASE, v);
+            CREATE INDEX ix_gid ON t(grp, id);
+            CREATE INDEX ix_3col ON t(b, k COLLATE RTRIM, grp DESC);
+            CREATE INDEX ix_short ON t(extra, k);
+            CREATE INDEX ix_def_fallback ON t(def_nz, k);
+            CREATE INDEX ix_wide_int ON t(v);
+            CREATE UNIQUE INDEX ix_uq_nulls ON uq(a, b);
+        """
+        for fp in [0i64, 1i64] {
+            let path = "/fast-ci-$fp"
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA bsqlite_fast_paths = $fp;")?
+            let _ = db.exec(seed_sql)?
+            let _ = db.exec(idx_sql)?
+            // UNIQUE conflicts fail with Constraint before writing any page, keeping SAVEPOINT live.
+            let _ = db.exec("BEGIN; SAVEPOINT sp;")?
+            assert (try db.exec("CREATE UNIQUE INDEX u1 ON uq_num(v)")) is .Err(.Constraint)
+            assert (try db.exec("CREATE UNIQUE INDEX u2 ON uq_nc(s COLLATE NOCASE)")) is .Err(.Constraint)
+            assert (try db.exec("CREATE UNIQUE INDEX u3 ON uq_rt(s COLLATE RTRIM)")) is .Err(.Constraint)
+            assert (try db.exec("CREATE UNIQUE INDEX u4 ON uq_comp(a, b)")) is .Err(.Constraint)
+            let _ = db.exec("ROLLBACK TO sp; INSERT INTO one_t VALUES ('after', 8); COMMIT;")?
+            // REINDEX exercises ss_build_index too.
+            let _ = db.exec("REINDEX ix_gv; REINDEX ix_k_nc;")?
+        }
+
+        // Compare every index tree's raw B-tree records byte-for-byte between fast_paths=0 and fast_paths=1.
+        let img0 = std.sys.Fs.read("/fast-ci-0")?
+        let img1 = std.sys.Fs.read("/fast-ci-1")?
+        let db0 = Database.open_writer("/fast-ci-0", "")?
+        defer Database.close(move db0)
+        let db1 = Database.open_writer("/fast-ci-1", "")?
+        defer Database.close(move db1)
+        let cat0 = read_catalog(mut db0.session.pager, .Committed)?
+        let cat1 = read_catalog(mut db1.session.pager, .Committed)?
+        assert cat0.schema.indexes.len() == cat1.schema.indexes.len() && cat0.schema.indexes.len() >= 14
+        for ii in 0..cat0.schema.indexes.len() {
+            let r0: Vec<Vec<u8>> = []
+            let r1: Vec<Vec<u8>> = []
+            bk_walk_records(img0, 512, cat0.schema.indexes[ii].root, 0, mut r0)?
+            bk_walk_records(img1, 512, cat1.schema.indexes[ii].root, 0, mut r1)?
+            assert r0.len() == r1.len()
+            for j in 0..r0.len() { assert bk_same(r0[j], r1[j]) }
+        }
+        assert rs_query_int(mut db1, "SELECT count(*) FROM one_t")? == 2
+        assert rs_query_int(mut db1, "SELECT count(*) FROM t INDEXED BY ix_k_nc WHERE k = 'ALPHA' COLLATE NOCASE")? == 3
+    }
+}
