@@ -26,7 +26,7 @@ priv struct JoinKey {
 }
 
 priv struct Lookup {
-    priv key: JoinKey,
+    priv keys: Vec<JoinKey>,
     priv positions: std.SecureMap<Vec<u8>, u64>,
     priv runs: Vec<Vec<u64>>,
     priv has_real: bool,
@@ -41,6 +41,19 @@ priv struct IntLookup {
     priv head: Vec<u32>,
     priv next: Vec<u32>,
     priv keys: Vec<i64>,
+    priv rows: Vec<u32>,
+    priv mask: u64,
+    priv hash_key: std.crypto.SipKey,
+}
+
+/// Flat-chained hash index for pairs of strictly INTEGER build keys.
+priv struct Int2Lookup {
+    priv k0: JoinKey,
+    priv k1: JoinKey,
+    priv head: Vec<u32>,
+    priv next: Vec<u32>,
+    priv keys0: Vec<i64>,
+    priv keys1: Vec<i64>,
     priv rows: Vec<u32>,
     priv mask: u64,
     priv hash_key: std.crypto.SipKey,
@@ -64,12 +77,15 @@ priv enum ProbeKind {
 /// Per-step metadata for a direct secondary-index or clustered-PK join probe.
 priv struct IndexProbe {
     priv key: JoinKey,
+    priv extra_keys: Vec<JoinKey> = [],
     priv table_idx: u64,
     priv root: u32,
     priv arity: u64,
     priv tail: IndexTail,
     priv index_key: IndexKey,
+    priv extra_index_keys: Vec<IndexKey> = [],
     priv probe_aff: Affinity,
+    priv extra_probe_affs: Vec<Affinity> = [],
     priv unique_single: bool,
     priv slots: Vec<u64>,
     priv primary: Vec<IndexKey>,
@@ -170,6 +186,7 @@ priv enum JoinStep {
     WalkRows(Vec<u64>, Residual),
     Probe(Lookup, Residual),
     ProbeInt(IntLookup, Residual),
+    ProbeInt2(Int2Lookup, Residual),
     ProbeRowid(JoinKey, u64, Residual),
     ProbeIndex(IndexProbe, Residual),
     Tvf(TvfKind, Vec<ExprId>, Residual),
@@ -488,39 +505,120 @@ priv fn classify_join_probe(schema: Schema, table: Table, hint: IndexHint, k: Jo
     }
 }
 
-priv fn build_index_probe(schema: Schema, table_idx: u64, table: Table, k: JoinKey, target: ProbeTarget) -> Option<IndexProbe> fails { Error } {
-    let .Some(tc) = local_to_table_col(table, k.right.to_u64()) else { return .None }
-    let ab: Affinity = table.cols[tc].affinity
+priv fn probe_col_aff(k: JoinKey, ab: Affinity) -> Affinity {
     // For TEXT-to-TEXT equality both sides already carry TEXT affinity, so
     // `compare` does not coerce numeric values to text; passing BLOB matches
     // `compare(v, Text, ev, Text)` without triggering `single_key_order`'s
     // one-sided numeric-to-text conversion against `.None`.
-    let probe_aff: Affinity = if k.numeric { ab } else if ab is .Text { .Blob } else { ab }
-    match target {
-        .Rowid => .None,
-        .Clustered => {
-            let .Some(cluster) = table.cluster else { return .None }
-            .Some(IndexProbe {
-                key: k, table_idx, root: table.root, arity: cluster.terms.len(),
-                tail: .Clustered(table_idx), index_key: cluster.terms[0], probe_aff,
-                unique_single: cluster.terms.len() == 1, slots: [], primary: [],
-            })
-        }
-        .Index(idx, unique_single) => {
-            let ix: DbIndex = schema.indexes[idx]
-            let lead: IndexKey = ix.layout.keys[0]
-            let (tail, slots, primary): (IndexTail, Vec<u64>, Vec<IndexKey>) = if table.without_rowid {
-                let .Some((prim, loc)) = primary_locator(schema, table, idx)? else { return .None }
-                (.Primary(idx), loc, prim)
-            } else {
-                (.Rowid, [], [])
+    if k.numeric { ab } else if ab is .Text { .Blob } else { ab }
+}
+
+priv fn match_index_prefix(table: Table, terms: [IndexKey], keys: [JoinKey], mut out: Vec<u64>) {
+    out.clear()
+    let cap: u64 = std.num.min(terms.len, MAX_INDEX_EQ)
+    for pos in 0..cap {
+        let ik: IndexKey = terms[pos]
+        if ik.coll is .Unknown { break }
+        let found: Option<u64> = for ki in 0..keys.len {
+            let k: JoinKey = keys[ki]
+            if k.coll != ik.coll { continue }
+            let .Some(tc) = local_to_table_col(table, k.right.to_u64()) else { continue }
+            if tc != ik.column { continue }
+            let col: ColSpec = table.cols[tc]
+            if col.generated_virtual || col.slot < 0 { continue }
+            break .Some(ki)
+        } else { .None }
+        let .Some(ki) = found else { break }
+        out.push(ki)
+    }
+}
+
+priv fn build_composite_index_probe(schema: Schema, table_idx: u64, table: Table, hint: IndexHint, keys: [JoinKey]) -> Option<(IndexProbe, Vec<u64>, ProbeKind)> fails { Error } {
+    if hint is .Table || hint is .Force || keys.len == 0 { return .None }
+    let best_clustered: bool = false
+    let best_idx: u64 = 0
+    let best_unique: bool = false
+    let best_matched: Vec<u64> = []
+    let cand: Vec<u64> = Vec.with_capacity(MAX_INDEX_EQ)
+
+    if table.without_rowid {
+        if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            match_index_prefix(table, cluster.terms.view_of(), keys, mut cand)
+            if cand.len() > 0 {
+                best_clustered = true
+                best_unique = cand.len() == cluster.terms.len()
+                best_matched = cand.clone()
             }
-            .Some(IndexProbe {
-                key: k, table_idx, root: ix.root, arity: ix.layout.arity,
-                tail, index_key: lead, probe_aff, unique_single, slots, primary,
-            })
         }
     }
+
+    for i in 0..schema.indexes.len() {
+        let ix: DbIndex = schema.indexes[i]
+        if !usable_table_index(ix, table) { continue }
+        match_index_prefix(table, ix.layout.keys.view_of(), keys, mut cand)
+        if cand.len() == 0 { continue }
+        let uniq: bool = ix.unique && !table.without_rowid && cand.len() == ix.layout.keys.len()
+        let better: bool = best_matched.len() == 0
+            || (!best_clustered && (cand.len() > best_matched.len() || (cand.len() == best_matched.len() && uniq && !best_unique)))
+            || (best_clustered && cand.len() > best_matched.len() && !best_unique)
+        if better {
+            best_clustered = false
+            best_idx = i
+            best_unique = uniq
+            best_matched = cand.clone()
+        }
+    }
+
+    if best_matched.len() == 0 { return .None }
+    let extra_n: u64 = best_matched.len() - 1
+    let extra_keys: Vec<JoinKey> = Vec.with_capacity(extra_n)
+    let extra_index_keys: Vec<IndexKey> = Vec.with_capacity(extra_n)
+    let extra_probe_affs: Vec<Affinity> = Vec.with_capacity(extra_n)
+
+    if best_clustered {
+        let .Some(cluster) = table.cluster else { return .None }
+        let k0: JoinKey = keys[best_matched[0]]
+        let .Some(tc0) = local_to_table_col(table, k0.right.to_u64()) else { return .None }
+        let aff0: Affinity = probe_col_aff(k0, table.cols[tc0].affinity)
+        for m in 1..best_matched.len() {
+            let km: JoinKey = keys[best_matched[m]]
+            let .Some(tcm) = local_to_table_col(table, km.right.to_u64()) else { return .None }
+            extra_keys.push(km)
+            extra_index_keys.push(cluster.terms[m])
+            extra_probe_affs.push(probe_col_aff(km, table.cols[tcm].affinity))
+        }
+        let ip = IndexProbe {
+            key: k0, extra_keys, table_idx, root: table.root, arity: cluster.terms.len(),
+            tail: .Clustered(table_idx), index_key: cluster.terms[0], extra_index_keys,
+            probe_aff: aff0, extra_probe_affs, unique_single: best_unique, slots: [], primary: [],
+        }
+        return .Some((move ip, move best_matched, .Clustered))
+    }
+
+    let ix: DbIndex = schema.indexes[best_idx]
+    let k0: JoinKey = keys[best_matched[0]]
+    let .Some(tc0) = local_to_table_col(table, k0.right.to_u64()) else { return .None }
+    let aff0: Affinity = probe_col_aff(k0, table.cols[tc0].affinity)
+    for m in 1..best_matched.len() {
+        let km: JoinKey = keys[best_matched[m]]
+        let .Some(tcm) = local_to_table_col(table, km.right.to_u64()) else { return .None }
+        extra_keys.push(km)
+        extra_index_keys.push(ix.layout.keys[m])
+        extra_probe_affs.push(probe_col_aff(km, table.cols[tcm].affinity))
+    }
+    let (tail, slots, primary): (IndexTail, Vec<u64>, Vec<IndexKey>) = if table.without_rowid {
+        let .Some((prim, loc)) = primary_locator(schema, table, best_idx)? else { return .None }
+        (.Primary(best_idx), loc, prim)
+    } else {
+        (.Rowid, [], [])
+    }
+    let ip = IndexProbe {
+        key: k0, extra_keys, table_idx, root: ix.root, arity: ix.layout.arity,
+        tail, index_key: ix.layout.keys[0], extra_index_keys,
+        probe_aff: aff0, extra_probe_affs, unique_single: best_unique, slots, primary,
+    }
+    let pkind: ProbeKind = if best_unique { .UniqueSecondary } else { .Secondary }
+    .Some((move ip, move best_matched, pkind))
 }
 
 priv fn should_use_index_probe(kind: ProbeKind, outer_est: u64, inner_est: u64) -> bool {
@@ -558,31 +656,38 @@ priv fn key_rank(schema: Schema, tidx: Option<u64>, hint: IndexHint, k: JoinKey)
     }
 }
 
-priv fn best_on_key(q: Query, t: TableRef, schema: Schema, tidx: Option<u64>, hint: IndexHint, n: u64, source: u64, start: u64, e: ExprId, all_safe: bool) -> Option<JoinKey> {
+priv fn collect_on_keys(q: Query, t: TableRef, schema: Schema, tidx: Option<u64>, hint: IndexHint, n: u64, source: u64, start: u64, e: ExprId, all_safe: bool) -> Vec<JoinKey> {
+    let out: Vec<JoinKey> = []
     let raw: Vec<ExprId> = []
     flatten_and(q, e, mut raw)
     if !all_safe {
-        // Keep left-to-right ON evaluation when any conjunct may fail or vary:
-        // only pick the first equality before any unsafe conjunct.
         let srcs: Vec<u64> = []
         for ce in raw {
             srcs.clear()
             if !collect_sources(q, t, n, ce, mut srcs) { break }
-            if join_key(q, t, source, start, ce) is .Some(k) { return .Some(k) }
+            if join_key(q, t, source, start, ce) is .Some(k) { out.push(k); break }
         }
-        return .None
+        return out
     }
-    let best: Option<JoinKey> = .None
+    let best_pos: u64 = 0
     let best_rank: u64 = 0
     for ce in raw {
         let .Some(k) = join_key(q, t, source, start, ce) else { continue }
+        let dup = for existing in out { if existing.matched.raw == k.matched.raw { break true } } else { false }
+        if dup { continue }
         let rank: u64 = key_rank(schema, tidx, hint, k)
-        if best is .None || rank > best_rank {
-            best = .Some(k)
+        if out.len() == 0 || rank > best_rank {
+            best_pos = out.len()
             best_rank = rank
         }
+        out.push(k)
     }
-    best
+    if best_pos > 0 {
+        let top = out[best_pos]
+        out[best_pos] = out[0]
+        out[0] = top
+    }
+    out
 }
 
 priv fn equi_key(q: Query, t: TableRef, source: u64, start: u64, placed: [bool], e: ExprId) -> Option<JoinKey> {
@@ -619,6 +724,40 @@ priv fn pack_join_key(k: JoinKey, packed: bool, packed_locals: [u32]) -> JoinKey
 /// A probe hit proves only the matched equality TRUE. Strip it from the root or
 /// from the root `AND`, keeping the other operand whole. Deeper shapes keep the
 /// whole ON expression so three-valued evaluation still reaches every operand.
+priv fn expr_in_skips(e: ExprId, skips: [ExprId]) -> bool {
+    for s in skips {
+        if s.raw == e.raw { return true }
+    }
+    false
+}
+
+/// Recursively strips matched equality leaves from a top-level `AND` tree.
+/// Returns `.Some(.None)` if every conjunct was stripped, `.Some(.Some(rem))`
+/// if one single conjunct remains, or `.None` if 2+ unstripped conjuncts remain.
+priv fn strip_on_node(q: Query, e: ExprId, skips: [ExprId]) -> Option<Option<ExprId>> {
+    if expr_in_skips(e, skips) { return .Some(.None) }
+    if q.exprs[e.raw].kind is .And(a, b) {
+        let la = strip_on_node(q, a, skips)
+        let rb = strip_on_node(q, b, skips)
+        return match (la, rb) {
+            (.Some(.None), .Some(.None)) => .Some(.None),
+            (.Some(.None), .Some(.Some(r))) => .Some(.Some(r)),
+            (.Some(.Some(l)), .Some(.None)) => .Some(.Some(l)),
+            _ => .None,
+        }
+    }
+    .Some(.Some(e))
+}
+
+priv fn strip_on_many(q: Query, root: ExprId, skips: [ExprId]) -> Residual {
+    if skips.len == 0 { return .All }
+    match strip_on_node(q, root, skips) {
+        .Some(.None) => .None,
+        .Some(.Some(rem)) => if rem.raw == root.raw { .All } else { .One(rem) },
+        .None => .All,
+    }
+}
+
 priv fn strip_on(q: Query, root: ExprId, skip: ExprId) -> Residual {
     if root.raw == skip.raw { return .None }
     if q.exprs[root.raw].kind is .And(a, b) {
@@ -854,8 +993,7 @@ priv fn better_candidate(a: CandScore, b: CandScore) -> bool {
     a.source < b.source
 }
 
-priv fn join_bytes(k: JoinKey, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) {
-    bytes.clear()
+priv fn append_join_bytes(k: JoinKey, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) {
     if k.numeric && is_text(v) {
         if parse_numeric(val_bytes(v, buf), true) is .Some(n) {
             push_key(n, buf, mut bytes)
@@ -863,6 +1001,11 @@ priv fn join_bytes(k: JoinKey, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) {
         }
     }
     append_key(v, buf, k.coll, mut bytes)
+}
+
+priv fn join_bytes(k: JoinKey, v: Val, buf: Buf, mut bytes: std.bytes.Bytes) {
+    bytes.clear()
+    append_join_bytes(k, v, buf, mut bytes)
 }
 
 @inline
@@ -1181,4 +1324,54 @@ priv fn build_int_lookup_rows_with_key(k: JoinKey, rel: Relation, keep: [u64], u
         }
     }
     .Some(IntLookup { key: k, head, next, keys, rows, mask, hash_key })
+}
+
+@inline
+priv fn hash_int2_key(hash_key: std.crypto.SipKey, a: i64, b: i64) -> u64 {
+    hash_key.hash13_le(a.to_u64() ^ hash_key.hash13_le(b.to_u64(), 8u64), 8u64)
+}
+
+priv fn build_int2_lookup_rows(k0: JoinKey, k1: JoinKey, rel: Relation, keep: [u64], use_keep: bool, hash_key: std.crypto.SipKey, mut retained: u64) -> Option<Int2Lookup> {
+    let count: u64 = if use_keep { keep.len } else { rel.rows.len() }
+    if !(k0.coll is .Binary) || !(k1.coll is .Binary) || rel.rows.len() >= std.u32.MAX_U64 { return .None }
+    let non_null: u64 = 0
+    for pos in 0..count {
+        let at: u64 = if use_keep { keep[pos] } else { pos }
+        let v0 = rel.rows[at].vals[k0.right]
+        let v1 = rel.rows[at].vals[k1.right]
+        if v0 is .Null || v1 is .Null { continue }
+        if v0 is .Int(_) && v1 is .Int(_) {
+            non_null += 1
+        } else {
+            return .None
+        }
+    }
+    if non_null == 0 {
+        return .Some(Int2Lookup { k0, k1, head: [], next: [], keys0: [], keys1: [], rows: [], mask: 0, hash_key })
+    }
+    let buckets: u64 = 16
+    let target: u64 = non_null * 2
+    while buckets < target && buckets < (1u64 << 30) { buckets *= 2 }
+    let per_row: u64 = if use_keep { 24 } else { 20 }
+    if (try charge(mut retained, buckets * 4 + count * per_row)) is .Err(_) { return .None }
+    let head: Vec<u32> = Vec.filled(buckets, EMPTY_SLOT)
+    let next: Vec<u32> = Vec.filled(count, EMPTY_SLOT)
+    let keys0: Vec<i64> = Vec.filled(count, 0i64)
+    let keys1: Vec<i64> = Vec.filled(count, 0i64)
+    let rows: Vec<u32> = if use_keep { Vec.filled(count, 0u32) } else { [] }
+    let mask: u64 = buckets - 1
+    let pos: u64 = count
+    while pos > 0 {
+        pos -= 1
+        let at: u64 = if use_keep { keep[pos] } else { pos }
+        if rel.rows[at].vals[k0.right] is .Int(x0) && rel.rows[at].vals[k1.right] is .Int(x1) {
+            let b: u64 = hash_int2_key(hash_key, x0, x1) & mask
+            keys0[pos] = x0
+            keys1[pos] = x1
+            if use_keep { rows[pos] = at.to_u32() }
+            next[pos] = head[b]
+            head[b] = pos.to_u32()
+        }
+    }
+    .Some(Int2Lookup { k0, k1, head, next, keys0, keys1, rows, mask, hash_key })
 }

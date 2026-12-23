@@ -3307,3 +3307,87 @@ test "correlated WHERE accepts unqualified inner columns across forms, aliases, 
         assert tp_rows(mut db, "SELECT id FROM mum WHERE 300 = (SELECT sum(val) FROM kid WHERE parent = mum.id)") == "1"
     }
 }
+
+test "composite multi-column hash joins and composite index probes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/composite_join", "")?
+        defer Database.close(move db)
+
+        // 2-column integer INNER JOIN (ProbeInt2): duplicates, NULLs, negatives, int/real.
+        assert tp_exec_err(mut db, """
+            CREATE TABLE cj_a(k1 INT, k2 INT, v INT);
+            CREATE TABLE cj_b(k1 INT, k2 INT, w INT);
+            INSERT INTO cj_a VALUES
+                (1, 10, 100), (1, 10, 101), (1, 20, 102),
+                (-3, -7, 103), (NULL, 10, 104), (1, NULL, 105),
+                (2, 30, 106), (1.0, 10.0, 107), (1.5, 10, 108);
+            INSERT INTO cj_b VALUES
+                (1, 10, 1), (1, 10, 2), (1, 99, 3),
+                (-3, -7, 4), (NULL, 10, 5), (1, NULL, 6);
+        """) == "OK"
+        assert tp_rows(mut db, "SELECT a.v, b.w FROM cj_a a JOIN cj_b b ON a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.v, b.w") == "100,1;100,2;101,1;101,2;103,4;107,1;107,2"
+        // Same via WHERE clause (tests plan_inner_order multi-key path).
+        assert tp_rows(mut db, "SELECT a.v, b.w FROM cj_a a, cj_b b WHERE a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.v, b.w") == "100,1;100,2;101,1;101,2;103,4;107,1;107,2"
+        // 2-column LEFT JOIN with extra non-equi ON conjunct (tests strip_on_many + NULL padding when only 1 key matches).
+        assert tp_rows(mut db, "SELECT a.v, b.w FROM cj_a a LEFT JOIN cj_b b ON a.k1 = b.k1 AND a.k2 = b.k2 AND b.w > 1 ORDER BY a.v, b.w") == "100,2;101,2;102,NULL;103,4;104,NULL;105,NULL;106,NULL;107,2;108,NULL"
+        // 2-column mixed numeric affinity (INT vs REAL).
+        assert tp_exec_err(mut db, """
+            CREATE TABLE cj_num_a(k1 REAL, k2 INT, v INT);
+            CREATE TABLE cj_num_b(k1 INT, k2 REAL, w INT);
+            INSERT INTO cj_num_a VALUES (1.0, 5, 10), (1.5, 5, 11), (2.0, 5, 12);
+            INSERT INTO cj_num_b VALUES (1, 5.0, 20), (1, 5.5, 21), (2, 5.0, 22);
+        """) == "OK"
+        assert tp_rows(mut db, "SELECT a.v, b.w FROM cj_num_a a JOIN cj_num_b b ON a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.v, b.w") == "10,20;12,22"
+
+        // 3-column mixed-type join (Lookup multi-key): collation + prefix-free boundary ("ab","c") vs ("a","bc").
+        assert tp_exec_err(mut db, """
+            CREATE TABLE cj_t1(k1 TEXT, k2 TEXT COLLATE NOCASE, k3 INT, v INT);
+            CREATE TABLE cj_t2(k1 TEXT, k2 TEXT COLLATE NOCASE, k3 INT, w INT);
+            INSERT INTO cj_t1 VALUES ('ab', 'c', 1, 10), ('a', 'bc', 1, 20), ('ab', 'C', 1, 30), ('ab', NULL, 1, 40);
+            INSERT INTO cj_t2 VALUES ('a', 'bc', 1, 100), ('ab', 'c', 1, 200), ('ab', 'c', 2, 300);
+        """) == "OK"
+        assert tp_rows(mut db, "SELECT a.v, b.w FROM cj_t1 a JOIN cj_t2 b ON a.k1 = b.k1 AND a.k2 = b.k2 AND a.k3 = b.k3 ORDER BY a.v, b.w") == "10,200;20,100;30,200"
+
+        // Composite secondary index, UNIQUE composite index, and WITHOUT ROWID composite PK probes.
+        assert tp_exec_err(mut db, """
+            CREATE TABLE cj_probe_small(t INT, u INT, s TEXT);
+            INSERT INTO cj_probe_small VALUES (1, 50, 'a'), (1, 51, 'b'), (3, 50, 'c'), (1, NULL, 'n');
+            CREATE TABLE cj_sec(t INT, u INT, val INT);
+            CREATE INDEX cj_sec_tu ON cj_sec(t, u);
+            CREATE TABLE cj_uniq(t INT, u INT, val INT, UNIQUE(t, u));
+            CREATE TABLE cj_wor(t INT, u INT, val INT, PRIMARY KEY(t, u)) WITHOUT ROWID;
+        """) == "OK"
+        let ins_sec = "INSERT INTO cj_sec VALUES"
+        let ins_uniq = "INSERT INTO cj_uniq VALUES"
+        let ins_wor = "INSERT INTO cj_wor VALUES"
+        for i in 1..301u64 {
+            if i > 1 { ins_sec.push(","); ins_uniq.push(","); ins_wor.push(",") }
+            let row = "(${(i % 3) + 1},$i,${i * 10})"
+            ins_sec.push(row)
+            ins_uniq.push(row)
+            ins_wor.push(row)
+        }
+        assert tp_exec_err(mut db, ins_sec) == "OK"
+        assert tp_exec_err(mut db, "INSERT INTO cj_sec VALUES (1, 50, 9999), (1, 51, 8888);") == "OK"
+        assert tp_exec_err(mut db, ins_uniq) == "OK"
+        assert tp_exec_err(mut db, ins_wor) == "OK"
+        assert tp_rows(mut db, "SELECT a.s, b.val FROM cj_probe_small a JOIN cj_sec b ON a.t = b.t AND a.u = b.u ORDER BY a.s, b.val") == "a,9999;b,510;b,8888;c,500"
+        assert tp_rows(mut db, "SELECT a.s, b.val FROM cj_probe_small a JOIN cj_uniq b ON a.t = b.t AND a.u = b.u ORDER BY a.s, b.val") == "b,510;c,500"
+        assert tp_rows(mut db, "SELECT a.s, b.val FROM cj_probe_small a JOIN cj_wor b ON a.t = b.t AND a.u = b.u ORDER BY a.s, b.val") == "b,510;c,500"
+        assert tp_rows(mut db, "SELECT a.s, b.val FROM cj_probe_small a LEFT JOIN cj_wor b ON a.t = b.t AND a.u = b.u ORDER BY a.s") == "a,NULL;b,510;c,500;n,NULL"
+
+        // Low-cardinality first key (2 tenants x 5000 users = 10k rows): would fail ResourceLimit under 1-key hashing.
+        assert tp_exec_err(mut db, "CREATE TABLE cj_mt1(tenant INT, uid INT, val INT); CREATE TABLE cj_mt2(tenant INT, uid INT, val INT);") == "OK"
+        let ins_mt1 = "INSERT INTO cj_mt1 VALUES"
+        let ins_mt2 = "INSERT INTO cj_mt2 VALUES"
+        for i in 1..10001u64 {
+            if i > 1 { ins_mt1.push(","); ins_mt2.push(",") }
+            ins_mt1.push("(${i % 2},${i / 2},$i)")
+            ins_mt2.push("(${i % 2},${i / 2},${i * 2})")
+        }
+        assert tp_exec_err(mut db, ins_mt1) == "OK"
+        assert tp_exec_err(mut db, ins_mt2) == "OK"
+        assert tp_rows(mut db, "SELECT count(*), sum(a.val + b.val) FROM cj_mt1 a JOIN cj_mt2 b ON a.tenant = b.tenant AND a.uid = b.uid") == "10000,150015000"
+        assert tp_rows(mut db, "SELECT count(*), sum(b.val) FROM cj_mt1 a LEFT JOIN cj_mt2 b ON a.tenant = b.tenant AND a.uid = b.uid") == "10000,100010000"
+    }
+}

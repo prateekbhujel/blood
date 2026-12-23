@@ -79,9 +79,18 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
         if k == 0 {
             outer_est = limit_cap_est(q, std.num.max(1u64, inner_est))
         } else {
-            let idx_step: Option<(JoinStep, bool)> = if best_key is .Some(ci) && env.tables[ids[s]].outer is .Some(ti) {
-                if equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(key) {
-                    try_build_index_step(q, schema, ti, q.sources[s].hint, key, .None, outer_est, inner_est)?
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if best_key is .Some(ci) && env.tables[ids[s]].outer is .Some(ti) {
+                let all_keys: Vec<JoinKey> = []
+                if equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(k0) {
+                    all_keys.push(k0)
+                    for ci2 in 0..conjuncts.len {
+                        if ci2 == ci || assigned[ci2] || conjuncts[ci2].srcs.len() == 0 { continue }
+                        if !conjunct_ready(conjuncts[ci2].srcs.view_of(), placed.view_of(), s) { continue }
+                        if equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci2].expr) is .Some(k2) {
+                            all_keys.push(k2)
+                        }
+                    }
+                    try_build_index_step_multi(q, schema, ti, q.sources[s].hint, all_keys.view_of(), .None, outer_est, inner_est)?
                 } else { .None }
             } else { .None }
             if s == 0 { return idx_step is .Some }
@@ -127,17 +136,34 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
         let tidx: Option<u64> = env.tables[id].outer
         let is_outer_stream: bool = k == 0 && tidx is .Some
         let use_keep: bool = kept[s].active
-        let stripped_ci: Option<u64> = .None
+        let stripped_cis: Vec<u64> = []
         let (packed, packed_locals): (bool, Vec<u32>) = if is_packed_mat[s] { step_packing(scans[s]) } else { (false, []) }
         let step: JoinStep = if is_outer_stream {
             JoinStep.Walk(.None)
-        } else if best_key is .Some(ci) && equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(key) {
-            let idx_step: Option<(JoinStep, bool)> = if tidx is .Some(ti) {
-                try_build_index_step(q, schema, ti, q.sources[s].hint, key, .None, outer_est, ests[s].est_rows)?
+        } else if best_key is .Some(ci) && equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci].expr) is .Some(key0) {
+            let all_cis: Vec<u64> = [ci]
+            let all_keys: Vec<JoinKey> = [key0]
+            for ci2 in 0..conjuncts.len() {
+                if ci2 == ci || assigned[ci2] || conjuncts[ci2].srcs.len() == 0 { continue }
+                if !conjunct_ready(conjuncts[ci2].srcs.view_of(), placed.view_of(), s) { continue }
+                if equi_key(q, t, s, starts[s], placed.view_of(), conjuncts[ci2].expr) is .Some(k2) {
+                    let dup = for existing in all_keys { if existing.matched.raw == k2.matched.raw { break true } } else { false }
+                    if !dup {
+                        all_cis.push(ci2)
+                        all_keys.push(k2)
+                    }
+                }
+            }
+            let idx_step: Option<(JoinStep, Vec<u64>)> = if tidx is .Some(ti) {
+                try_build_index_step_multi(q, schema, ti, q.sources[s].hint, all_keys.view_of(), .None, outer_est, ests[s].est_rows)?
             } else { .None }
-            if idx_step is .Some((built, stripped)) {
-                if stripped && !(tail_where == .Inline && conjuncts[ci].from_where && is_secondary_index_step(built)) {
-                    stripped_ci = .Some(ci)
+            if idx_step is .Some((built, stripped_idxs)) {
+                let sec: bool = is_secondary_index_step(built)
+                for ki in stripped_idxs {
+                    let mci = all_cis[ki]
+                    if !(tail_where == .Inline && conjuncts[mci].from_where && sec) {
+                        stripped_cis.push(mci)
+                    }
                 }
                 move built
             } else {
@@ -150,9 +176,12 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
                     packed = pk_flag
                     packed_locals = pk_locs
                 }
-                let pk: JoinKey = pack_join_key(key, packed, packed_locals.view_of())?
-                let (built, stripped) = build_probe_with_key(q, pk, env.tables[id], kept[s].rows.view_of(), use_keep, .None, env.hash_key, mut retained)?
-                if stripped { stripped_ci = .Some(ci) }
+                let packed_keys: Vec<JoinKey> = Vec.with_capacity(all_keys.len())
+                for k in all_keys { packed_keys.push(pack_join_key(k, packed, packed_locals.view_of())?) }
+                let (built, flags) = build_probe_with_keys(q, move packed_keys, env.tables[id], kept[s].rows.view_of(), use_keep, .None, env.hash_key, mut retained)?
+                for ki in 0..flags.len() {
+                    if flags[ki] { stripped_cis.push(all_cis[ki]) }
+                }
                 if use_keep {
                     retained -= kept[s].rows.len() * 8
                     kept[s].rows.clear()
@@ -185,7 +214,8 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
             if assigned[ci] { continue }
             if !conjunct_ready(conjuncts[ci].srcs.view_of(), placed.view_of(), s) { continue }
             assigned[ci] = true
-            if stripped_ci is .Some(sci) && sci == ci { continue }
+            let skip = for sci in stripped_cis { if sci == ci { break true } } else { false }
+            if skip { continue }
             if tail_where == .Defer && k + 1 == n && conjuncts[ci].from_where { continue }
             on_filters.push(conjuncts[ci].expr)
         }
