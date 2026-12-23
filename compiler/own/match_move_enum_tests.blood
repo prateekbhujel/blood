@@ -669,3 +669,69 @@ test "match move: post-match use-after-move and immutable-borrow mutation stay r
     let imm_param = "${pre}fn bad(e: E) -> u64 { match e { .Pair { a, b } => touch(mut a) + b.len, .Empty => 0u64 } }"
     assert probe_actual(compile_probe(imm_param, ".bad")?) == "check:cannot_mutate_immutable_borrow"
 }
+
+test "match move: single owning binding stays owned when a sibling arm has a nested pattern (#1428)" {
+    let pre = """
+namespace p
+enum Why { Timeout, Closed }
+enum WhyMsg { Timeout(str), Closed }
+enum Got { Ok(str), Err(Why) }
+enum GotMsg { Ok(str), Err(WhyMsg) }
+enum Deep { Outer(GotMsg), Empty }
+fn keep(move item: str) -> u64 { item.len }
+"""
+    let ok_src = """
+${pre}
+fn collect(move got: Got) -> u64 {
+    match move got {
+        .Ok(item) => keep(move item),
+        .Err(.Timeout) => 0u64,
+        .Err(.Closed) => 1u64,
+    }
+}
+fn collect_nested_bind(move got: GotMsg) -> u64 {
+    match move got {
+        .Ok(item) => keep(move item),
+        .Err(.Timeout(msg)) => keep(move msg),
+        .Err(.Closed) => 1u64,
+    }
+}
+fn collect_three_levels(move d: Deep) -> u64 {
+    match move d {
+        .Outer(.Ok(item)) => keep(move item),
+        .Outer(.Err(.Timeout(msg))) => keep(move msg),
+        .Outer(.Err(.Closed)) => 1u64,
+        .Empty => 0u64,
+    }
+}
+"""
+    let ok_view = """
+${pre}
+fn read_view(got: Got) -> u64 {
+    match got {
+        .Ok(item) => item.len,
+        .Err(.Timeout) => 0u64,
+        .Err(.Closed) => 1u64,
+    }
+}
+fn read_live_local(move got: Got) -> u64 {
+    let n = match got {
+        .Ok(item) => item.len,
+        .Err(.Timeout) => 0u64,
+        .Err(.Closed) => 1u64,
+    }
+    n + match got { .Ok(s) => s.len, .Err(_) => 0u64 }
+}
+"""
+    let bad_view = "${pre}fn bad(got: Got) -> u64 { match got { .Ok(item) => keep(move item), .Err(.Timeout) => 0u64, .Err(.Closed) => 1u64 } }"
+    let bad_mut = "${pre}fn touch(mut s: str) -> u64 { s = \"\"; s.len }\nfn bad(got: Got) -> u64 { match got { .Ok(item) => touch(mut item), .Err(.Timeout) => 0u64, .Err(.Closed) => 1u64 } }"
+    let bad_uam = "${pre}fn bad(move got: Got) -> u64 { let n = match move got { .Ok(item) => keep(move item), .Err(.Timeout) => 0u64, .Err(.Closed) => 1u64 }; n + match got { .Ok(s) => s.len, .Err(_) => 0u64 } }"
+    assert compile_probe_closed(ok_src, ".collect")?.verdict == "accepted"
+    assert compile_probe_closed(ok_src, ".collect_nested_bind")?.verdict == "accepted"
+    assert compile_probe_closed(ok_src, ".collect_three_levels")?.verdict == "accepted"
+    assert compile_probe_closed(ok_view, ".read_view")?.verdict == "accepted"
+    assert compile_probe_closed(ok_view, ".read_live_local")?.verdict == "accepted"
+    assert probe_actual(compile_probe(bad_view, ".bad")?) == "not_copyable"
+    assert probe_actual(compile_probe(bad_mut, ".bad")?) == "check:cannot_mutate_immutable_borrow"
+    assert probe_actual(compile_probe(bad_uam, ".bad")?) == "use_after_move"
+}
