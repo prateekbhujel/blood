@@ -2335,3 +2335,52 @@ test "C26 vb_grid_add_collect falls through to vb_add_off_cmp when scale scan mi
     // through to `vb_add_off_cmp(2 * w, 0, w)` proves `a * w + 2 * w <= n * w` via `a < n`.
     assert vb_grid_add_has(mut pool.sc, env, 64u8, Aff { root: aw, offset: 0 }, Aff { root: w, offset: 0, scale: 2 })
 }
+
+test "facts_proves_scaled_edge_bridged proves strided scaled index bounds and rejects OOB/signed/overflow" {
+    let sc = DiffScratch {}
+    let u = Option<Span>.Some(Span.Unsigned { bits: 64, lo: 0, hi: 1000 })
+    let u4 = Option<Span>.Some(Span.Unsigned { bits: 64, lo: 0, hi: 4000 })
+    let u_big = Option<Span>.Some(Span.Unsigned { bits: 64, lo: 0, hi: std.u64.MAX })
+    let s = Option<Span>.Some(Span.Signed { bits: 64, lo: 0, hi: 1000 })
+
+    // 1. LHS-bridged (strided outer loop + scaled inner index), with empty unscaled `f.edges`:
+    // 0: idx, 1: q, 2: n, 3: obs_len, 4: idx_s, 5: obs_s, 6: idx_ov, 7: n_ov.
+    let f = FlowFacts { spans: [u, u, u, u4, s, s, u_big, u], edges: [] }
+    FlowFacts.add_scaled_rel(mut f, 0u32, 1, 1u32, 8, 7)
+    FlowFacts.add_scaled_rel(mut f, 1u32, 8, 2u32, 1, -8)
+    FlowFacts.add_scaled_rel(mut f, 2u32, 4, 3u32, 1, 0)
+    let se_before = f.scaled_edges.len()
+    let obs_a = Aff { root: 3, offset: 0, scale: 1 }
+    assert FlowFacts.proves_le_with(f, Aff { root: 0, offset: 3, scale: 4 }, obs_a, BoundKind.Strict, mut sc)
+    assert FlowFacts.proves_le_with(f, Aff { root: 0, offset: 4, scale: 4 }, obs_a, BoundKind.Inclusive, mut sc)
+    assert !FlowFacts.proves_le_with(f, Aff { root: 0, offset: 4, scale: 4 }, obs_a, BoundKind.Strict, mut sc)
+    // Signed and overflowing endpoints must stay rejected.
+    FlowFacts.add_edge(mut f, 4u32, 0u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut f, 3u32, 5u32, 0, 0, BoundKind.Inclusive)
+    FlowFacts.add_edge(mut f, 6u32, 0u32, 0, 0, BoundKind.Inclusive)
+    assert !FlowFacts.proves_le_with(f, Aff { root: 4, offset: 0, scale: 4 }, Aff { root: 5, offset: 0, scale: 1 }, BoundKind.Inclusive, mut sc)
+    assert !FlowFacts.proves_le_with(f, Aff { root: 6, offset: 0, scale: 4 }, obs_a, BoundKind.Inclusive, mut sc)
+    // Overflow in `want - se.c` (`0 - i64.MIN`) must be rejected rather than wrapping.
+    let f_ov = FlowFacts { spans: [u, u, u, u4], edges: [] }
+    FlowFacts.add_scaled_rel(mut f_ov, 0u32, 1, 1u32, 8, 7)
+    FlowFacts.add_scaled_rel(mut f_ov, 1u32, 8, 2u32, 1, -8)
+    FlowFacts.add_scaled_rel(mut f_ov, 2u32, 4, 3u32, 1, std.i64.MIN)
+    assert !FlowFacts.proves_le_with(f_ov, Aff { root: 0, offset: 0, scale: 4 }, Aff { root: 3, offset: 0, scale: 1 }, BoundKind.Inclusive, mut sc)
+    assert f.scaled_edges.len() == se_before
+
+    // 2. LHS-bridged with div_mode = true: 3*idx <= m, m <= 3*n - 3 => idx <= n - 1, 4*n <= obs_len.
+    let fd = FlowFacts { spans: [u, u4, u, u4], edges: [] }
+    FlowFacts.add_scaled_rel(mut fd, 0u32, 3, 1u32, 1, 0)
+    FlowFacts.add_scaled_rel(mut fd, 1u32, 1, 2u32, 3, -3)
+    FlowFacts.add_scaled_rel(mut fd, 2u32, 4, 3u32, 1, 0)
+    assert FlowFacts.proves_le_with(fd, Aff { root: 0, offset: 3, scale: 4 }, Aff { root: 3, offset: 0, scale: 1 }, BoundKind.Strict, mut sc)
+    assert !FlowFacts.proves_le_with(fd, Aff { root: 0, offset: 4, scale: 4 }, Aff { root: 3, offset: 0, scale: 1 }, BoundKind.Strict, mut sc)
+
+    // 3. RHS-bridged: 4*idx <= cap, cap <= 8*q, 8*q <= obs_len - 8 => 4*idx + 7 < obs_len.
+    let fr = FlowFacts { spans: [u, u4, u, u4], edges: [] }
+    FlowFacts.add_scaled_rel(mut fr, 0u32, 4, 1u32, 1, 0)
+    FlowFacts.add_scaled_rel(mut fr, 1u32, 1, 2u32, 8, 0)
+    FlowFacts.add_scaled_rel(mut fr, 2u32, 8, 3u32, 1, -8)
+    assert FlowFacts.proves_le_with(fr, Aff { root: 0, offset: 7, scale: 4 }, Aff { root: 3, offset: 0, scale: 1 }, BoundKind.Strict, mut sc)
+    assert !FlowFacts.proves_le_with(fr, Aff { root: 0, offset: 8, scale: 4 }, Aff { root: 3, offset: 0, scale: 1 }, BoundKind.Strict, mut sc)
+}

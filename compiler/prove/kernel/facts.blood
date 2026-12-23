@@ -298,6 +298,63 @@ priv fn facts_scaled_chain_bound(f: FlowFacts, ns: u64, lhs_root: u32, sa: i64, 
     best
 }
 
+/// Proves `sa * lhs_root - sb * rhs_root <= want` (`sa != sb`) through one matching scaled edge
+/// `se` (`se.sa == sa && se.sb == sb`) when one endpoint connects directly via `f.edges` and the
+/// other endpoint connects via a 2-hop scaled bridge (`facts_proves_scaled_bridge_any`).
+/// Covers strided-loop patterns such as `idx = i + k` (`1*idx <= S*q + (S - 1)`, `S*q <= n - S`)
+/// indexed at `dst[idx * K + c]` under `dst.len() >= n * K`.
+priv fn facts_proves_scaled_edge_bridged(
+    f: FlowFacts,
+    ns: u64,
+    lhs_root: u32,
+    sa: i64,
+    rhs_root: u32,
+    sb: i64,
+    want: i64,
+    max_q: u64,
+    mut sc: DiffScratch,
+    trust_stamp: bool,
+) -> bool {
+    let raw_n = f.scaled_edges.len()
+    if sa < 1 || sb < 1 || sa == sb || raw_n < 2 { return false }
+    let nse = if raw_n > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { raw_n }
+    let synced = false
+    let bridge_budget: u64 = 8u64
+    for ei: u64 in 0..nse {
+        let se = f.scaled_edges[ei]
+        if se.sa != sa || se.sb != sb || facts_is_float(f, se.a) || facts_is_float(f, se.b) { continue }
+        if !synced { facts_ensure_synced(f, mut sc, trust_stamp); synced = true }
+        let .Some(r1) = sub_i64(want, se.c) else { continue }
+        if lhs_root != se.a {
+            if facts_diff_synced_q(f, ns, se.b, rhs_root, mut sc) is .Some(d2) {
+                if mul_i64(se.sb, d2) is .Some(sd2) && sub_i64(r1, sd2) is .Some(r2) {
+                    if floor_div_pos(r2, se.sa) is .Some(need_d1) {
+                        if bridge_budget == 0u64 { return false }
+                        bridge_budget -= 1u64
+                        if facts_proves_scaled_bridge_any(f, ns, lhs_root, se.a, need_d1, max_q, mut sc, trust_stamp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if se.b != rhs_root {
+            if facts_diff_synced_q(f, ns, lhs_root, se.a, mut sc) is .Some(d1) {
+                if mul_i64(se.sa, d1) is .Some(sd1) && sub_i64(r1, sd1) is .Some(r2) {
+                    if floor_div_pos(r2, se.sb) is .Some(need_d2) {
+                        if bridge_budget == 0u64 { return false }
+                        bridge_budget -= 1u64
+                        if facts_proves_scaled_bridge_any(f, ns, se.b, rhs_root, need_d2, max_q, mut sc, trust_stamp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn FlowFacts.proves_le_with(f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind, mut sc: DiffScratch) -> bool {
     if !sc.shadow_trace { return facts_proves_le_inner(f, lhs, rhs, bound, mut sc, false) }
     let ok = facts_proves_le_inner(f, lhs, rhs, bound, mut sc, false)
@@ -401,6 +458,10 @@ priv fn facts_proves_le_inner(f: FlowFacts, lhs: Aff, rhs: Aff, bound: BoundKind
     }
     if both_u && f.scaled_edges.len() >= 2 {
         if facts_scaled_chain_bound(f, ns, lhs.root, lhs.scale, rhs.root, rhs.scale, MAX_BRIDGE_DIFF_QUERIES, mut sc, trust_stamp) is .Some(total) && total <= want {
+            if sc.shadow_verify { shadow_note_proves_le(mut sc.shadow, 3u8) }
+            return true
+        }
+        if facts_proves_scaled_edge_bridged(f, ns, lhs.root, lhs.scale, rhs.root, rhs.scale, want, MAX_BRIDGE_DIFF_QUERIES, mut sc, trust_stamp) {
             if sc.shadow_verify { shadow_note_proves_le(mut sc.shadow, 3u8) }
             return true
         }
